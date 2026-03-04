@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Controle de Fatura - Cartão de Crédito</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getFirestore, collection, onSnapshot, addDoc, deleteDoc, doc, query } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+
+        // Configurações do Firebase (Injetadas pelo ambiente)
+        const firebaseConfig = JSON.parse(__firebase_config);
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'controle-fatura-app';
+
+        let user = null;
+
+        // Iniciar Autenticação (Necessário para o Firestore funcionar)
+        const initAuth = async () => {
+            try {
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (error) {
+                console.error("Erro na autenticação:", error);
+            }
+        };
+
+        initAuth();
+
+        onAuthStateChanged(auth, (u) => {
+            user = u;
+            if (user) {
+                setupRealtimeUpdates();
+            }
+        });
+
+        // Variáveis Globais para manter a lógica original
+        window.expenses = [];
+        let chartInstance = null;
+        let currentFilter = 'all';
+        let sortConfig = { key: 'date', direction: 'asc' };
+
+        const monthNames = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"];
+
+        // Funções de Utilidade
+        const formatBRL = (v) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(v);
+        const formatDate = (dateStr) => {
+            if(!dateStr) return '';
+            const [y, m, d] = dateStr.split('-');
+            return `${d}/${m}/${y}`;
+        };
+
+        const formatMonthYear = (yyyymm) => {
+            const [y, m] = yyyymm.split('-');
+            return `${monthNames[parseInt(m)-1]}/${y}`;
+        };
+
+        const getMonthKey = (startDateStr, monthsToAdd) => {
+            const [y, m, d] = startDateStr.split('-');
+            let date = new Date(parseInt(y), parseInt(m) - 1, 1);
+            date.setMonth(date.getMonth() + monthsToAdd);
+            return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+        };
+
+        const getMonthDiff = (startDateStr, targetYyyyMm) => {
+            const [y1, m1] = startDateStr.split('-');
+            const [y2, m2] = targetYyyyMm.split('-');
+            return (parseInt(y2) - parseInt(y1)) * 12 + (parseInt(m2) - parseInt(m1));
+        };
+
+        // Escutar mudanças no Banco de Dados em tempo real
+        function setupRealtimeUpdates() {
+            const q = collection(db, 'artifacts', appId, 'public', 'data', 'compras');
+            onSnapshot(q, (snapshot) => {
+                window.expenses = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                updateApp();
+            }, (error) => {
+                console.error("Erro ao ler dados:", error);
+            });
+        }
+
+        window.updateApp = () => {
+            const timelineData = calculateTimeline();
+            updateChart(timelineData);
+            updateFilterDropdown(timelineData);
+            renderList();
+        }
+
+        function calculateTimeline() {
+            const monthlyTotals = {};
+            let grandTotal = 0;
+            window.expenses.forEach(exp => {
+                grandTotal += (exp.installmentValue * exp.installmentsCount);
+                for (let i = 0; i < exp.installmentsCount; i++) {
+                    const monthKey = getMonthKey(exp.date, i);
+                    if (!monthlyTotals[monthKey]) monthlyTotals[monthKey] = 0;
+                    monthlyTotals[monthKey] += exp.installmentValue;
+                }
+            });
+            document.getElementById('totalGlobal').innerText = `Dívida Total: ${formatBRL(grandTotal)}`;
+            return monthlyTotals;
+        }
+
+        function updateChart(monthlyTotals) {
+            const ctx = document.getElementById('timelineChart').getContext('2d');
+            const sortedMonthKeys = Object.keys(monthlyTotals).sort();
+            const labels = sortedMonthKeys.map(key => formatMonthYear(key));
+            const dataValues = sortedMonthKeys.map(key => monthlyTotals[key]);
+
+            if (chartInstance) chartInstance.destroy();
+
+            chartInstance = new Chart(ctx, {
+                type: 'bar',
+                data: {
+                    labels: labels,
+                    datasets: [{
+                        label: 'Total Mensal',
+                        data: dataValues,
+                        backgroundColor: '#4f46e5',
+                        borderRadius: 6
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    scales: {
+                        y: { beginAtZero: true, ticks: { callback: v => 'R$ ' + v } }
+                    }
+                }
+            });
+        }
+
+        function updateFilterDropdown(monthlyTotals) {
+            const filterSelect = document.getElementById('monthFilter');
+            const sortedMonthKeys = Object.keys(monthlyTotals).sort();
+            const prev = filterSelect.value;
+            filterSelect.innerHTML = '<option value="all">Todos os meses</option>';
+            sortedMonthKeys.forEach(key => {
+                const opt = document.createElement('option');
+                opt.value = key;
+                opt.textContent = formatMonthYear(key);
+                filterSelect.appendChild(opt);
+            });
+            filterSelect.value = sortedMonthKeys.includes(prev) ? prev : 'all';
+        }
+
+        window.setSort = (key) => {
+            if (sortConfig.key === key) {
+                sortConfig.direction = sortConfig.direction === 'asc' ? 'desc' : 'asc';
+            } else {
+                sortConfig.key = key;
+                sortConfig.direction = 'asc';
+            }
+            renderList();
+        }
+
+        function renderList() {
+            const tbody = document.getElementById('expenseList');
+            const emptyState = document.getElementById('emptyState');
+            tbody.innerHTML = '';
+            
+            let filtered = [...window.expenses];
+
+            if (currentFilter !== 'all') {
+                filtered = filtered.filter(exp => {
+                    const diff = getMonthDiff(exp.date, currentFilter);
+                    return diff >= 0 && diff < exp.installmentsCount;
+                });
+            }
+
+            filtered.sort((a, b) => {
+                let valA, valB;
+                if (sortConfig.key === 'totalValue') {
+                    valA = a.installmentValue * a.installmentsCount;
+                    valB = b.installmentValue * b.installmentsCount;
+                } else if (sortConfig.key === 'installmentValue') {
+                    valA = a.installmentValue;
+                    valB = b.installmentValue;
+                } else if (sortConfig.key === 'date') {
+                    valA = new Date(a.date).getTime();
+                    valB = new Date(b.date).getTime();
+                } else {
+                    valA = String(a[sortConfig.key]).toLowerCase();
+                    valB = String(b[sortConfig.key]).toLowerCase();
+                }
+                if (valA < valB) return sortConfig.direction === 'asc' ? -1 : 1;
+                if (valA > valB) return sortConfig.direction === 'asc' ? 1 : -1;
+                return 0;
+            });
+
+            if (filtered.length === 0) {
+                emptyState.classList.remove('hidden');
+            } else {
+                emptyState.classList.add('hidden');
+                filtered.forEach(exp => {
+                    const total = exp.installmentValue * exp.installmentsCount;
+                    let progText = `${exp.installmentsCount}x`;
+                    let badgeClass = "bg-slate-100 text-slate-600";
+                    if (currentFilter !== 'all') {
+                        const cur = getMonthDiff(exp.date, currentFilter) + 1;
+                        progText = `${cur} de ${exp.installmentsCount}`;
+                        badgeClass = "bg-indigo-100 text-indigo-700";
+                    }
+                    const tr = document.createElement('tr');
+                    tr.innerHTML = `
+                        <td class="px-6 py-4 font-medium">${exp.name}</td>
+                        <td class="px-6 py-4 text-slate-500">${formatDate(exp.date)}</td>
+                        <td class="px-6 py-4 font-semibold">${formatBRL(exp.installmentValue)}</td>
+                        <td class="px-6 py-4"><span class="px-2 py-1 rounded-full text-[10px] font-bold uppercase tracking-tight ${badgeClass}">${progText}</span></td>
+                        <td class="px-6 py-4 font-bold text-slate-900">${formatBRL(total)}</td>
+                        <td class="px-6 py-4 text-right">
+                            <button onclick="window.deleteExpense('${exp.id}')" class="text-slate-300 hover:text-red-500 transition-colors"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
+                        </td>
+                    `;
+                    tbody.appendChild(tr);
+                });
+                lucide.createIcons();
+            }
+        }
+
+        window.deleteExpense = async (docId) => {
+            if (!user) return;
+            try {
+                await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'compras', docId));
+                showToast("Compra excluída!");
+            } catch (e) {
+                showToast("Erro ao excluir", "error");
+            }
+        }
+
+        window.showToast = (msg, type = 'success') => {
+            const container = document.getElementById('toastContainer');
+            const toast = document.createElement('div');
+            toast.className = `${type === 'success' ? 'bg-emerald-600' : 'bg-rose-600'} text-white px-5 py-3 rounded-xl shadow-lg flex items-center gap-3 transition-all transform translate-y-0 opacity-100 border border-white/10`;
+            toast.innerHTML = `<i data-lucide="${type === 'success' ? 'check-circle' : 'alert-circle'}" class="w-5 h-5"></i><span class="text-sm font-medium">${msg}</span>`;
+            container.appendChild(toast);
+            lucide.createIcons();
+            setTimeout(() => { toast.style.opacity = '0'; setTimeout(() => toast.remove(), 500); }, 3000);
+        }
+
+        // Lógica de Importação com Verificação de Duplicados no Firestore
+        window.processImportedData = async (data) => {
+            if (!user) return;
+            let countImported = 0;
+            let countIgnored = 0;
+
+            for (const row of data) {
+                const name = row['Descrição'] || row['Nome da Compra'] || row['Descrição'];
+                const dateRaw = row['Data de compra'] || row['Data'];
+                const valueRaw = row['Valor (em R$)'] || row['Valor'];
+                const installmentRaw = row['Parcela'];
+
+                if (name && dateRaw && valueRaw) {
+                    let dStr = "";
+                    if (dateRaw instanceof Date) {
+                        const y = dateRaw.getFullYear();
+                        const m = String(dateRaw.getMonth() + 1).padStart(2, '0');
+                        const d = String(dateRaw.getDate()).padStart(2, '0');
+                        dStr = `${y}-${m}-${d}`;
+                    } else {
+                        const parts = String(dateRaw).split('/');
+                        if (parts.length === 3) dStr = `${parts[2]}-${parts[1]}-${parts[0]}`;
+                    }
+
+                    let val = typeof valueRaw === 'string' ? parseFloat(valueRaw.replace(/[^\d,.-]/g, '').replace(',', '.')) : parseFloat(valueRaw);
+                    
+                    let totalInstallments = 1;
+                    if (installmentRaw) {
+                        const s = String(installmentRaw);
+                        if (s.includes('/')) {
+                            totalInstallments = parseInt(s.split('/')[1]) || 1;
+                        } else {
+                            totalInstallments = parseInt(s) || 1;
+                        }
+                    }
+
+                    if (dStr && !isNaN(val)) {
+                        const isDuplicate = window.expenses.some(existing => 
+                            existing.name.trim().toLowerCase() === name.trim().toLowerCase() && 
+                            existing.date === dStr && 
+                            Math.abs(existing.installmentValue - val) < 0.01
+                        );
+
+                        if (!isDuplicate) {
+                            await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'compras'), {
+                                name: name,
+                                date: dStr,
+                                installmentValue: val,
+                                installmentsCount: totalInstallments,
+                                createdAt: new Date().toISOString()
+                            });
+                            countImported++;
+                        } else {
+                            countIgnored++;
+                        }
+                    }
+                }
+            }
+
+            if (countImported > 0) {
+                showToast(`${countImported} novos itens importados!`);
+            } else if (countIgnored > 0) {
+                showToast(`${countIgnored} duplicados ignorados.`, 'error');
+            }
+            document.getElementById('excelUpload').value = '';
+        }
+
+        // Event Listeners
+        document.getElementById('expenseForm').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            if (!user) return;
+            
+            const name = document.getElementById('expName').value;
+            const date = document.getElementById('expDate').value;
+            const val = parseFloat(document.getElementById('expValue').value);
+            const inst = parseInt(document.getElementById('expInstallments').value);
+
+            const isDuplicate = window.expenses.some(existing => 
+                existing.name.trim().toLowerCase() === name.trim().toLowerCase() && 
+                existing.date === date && 
+                Math.abs(existing.installmentValue - val) < 0.01
+            );
+
+            if (isDuplicate) {
+                showToast('Esta compra já existe!', 'error');
+                return;
+            }
+
+            await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'compras'), {
+                name: name,
+                date: date,
+                installmentValue: val,
+                installmentsCount: inst,
+                createdAt: new Date().toISOString()
+            });
+
+            e.target.reset();
+            showToast("Compra salva!");
+        });
+
+        document.getElementById('excelUpload').addEventListener('change', function(e) {
+            const file = e.target.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = (evt) => {
+                const data = new Uint8Array(evt.target.result);
+                const workbook = XLSX.read(data, { type: 'array', cellDates: true });
+                const worksheet = workbook.Sheets[workbook.SheetNames[0]];
+                const json = XLSX.utils.sheet_to_json(worksheet);
+                window.processImportedData(json);
+            };
+            reader.readAsArrayBuffer(file);
+        });
+
+        document.getElementById('monthFilter').addEventListener('change', (e) => {
+            currentFilter = e.target.value;
+            renderList();
+        });
+
+        lucide.createIcons();
+    </script>
+</head>
+<body class="bg-slate-50 text-slate-800 font-sans min-h-screen pb-12">
+
+    <header class="bg-indigo-600 text-white shadow-md">
+        <div class="max-w-6xl mx-auto px-4 py-6 flex items-center gap-3">
+            <i data-lucide="credit-card" class="w-8 h-8"></i>
+            <h1 class="text-2xl font-bold">Controle de Fatura Mensal (Nuvem)</h1>
+        </div>
+    </header>
+
+    <main class="max-w-6xl mx-auto px-4 mt-8 space-y-8">
+        
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
+            <div class="bg-white p-6 rounded-2xl shadow-sm border border-slate-100 lg:col-span-1">
+                <div class="flex items-center gap-2 mb-6">
+                    <i data-lucide="plus-circle" class="w-5 h-5 text-indigo-600"></i>
+                    <h2 class="text-lg font-semibold">Nova Compra</h2>
+                </div>
+                
+                <form id="expenseForm" class="space-y-4">
+                    <div>
+                        <label class="block text-sm font-medium text-slate-600 mb-1">Nome da Compra</label>
+                        <input type="text" id="expName" required placeholder="Ex: Celular Novo" class="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-indigo-500 outline-none transition-all">
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium text-slate-600 mb-1">Data da Compra</label>
+                        <input type="date" id="expDate" required class="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-indigo-500 outline-none transition-all">
+                    </div>
+                    <div class="grid grid-cols-2 gap-4">
+                        <div>
+                            <label class="block text-sm font-medium text-slate-600 mb-1">Parcela</label>
+                            <div class="relative">
+                                <span class="absolute left-3 top-2.5 text-slate-400">R$</span>
+                                <input type="number" id="expValue" required min="0.01" step="0.01" class="w-full pl-9 pr-4 py-2 rounded-lg border border-slate-300 outline-none transition-all">
+                            </div>
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium text-slate-600 mb-1">Qtd</label>
+                            <input type="number" id="expInstallments" required min="1" step="1" class="w-full px-4 py-2 rounded-lg border border-slate-300 outline-none transition-all">
+                        </div>
+                    </div>
+                    <button type="submit" class="w-full mt-4 bg-indigo-600 hover:bg-indigo-700 text-white font-medium py-2.5 rounded-lg transition-colors flex justify-center items-center gap-2">
+                        <i data-lucide="save" class="w-4 h-4"></i> Salvar na Nuvem
+                    </button>
+                    <div class="relative flex py-3 items-center">
+                        <div class="flex-grow border-t border-slate-200"></div>
+                        <span class="flex-shrink-0 mx-4 text-slate-400 text-sm">ou</span>
+                        <div class="flex-grow border-t border-slate-200"></div>
+                    </div>
+                    <label for="excelUpload" class="w-full cursor-pointer bg-slate-50 hover:bg-slate-100 text-slate-700 font-medium py-2.5 rounded-lg transition-colors flex justify-center items-center gap-2 border border-slate-300 shadow-sm">
+                        <i data-lucide="file-spreadsheet" class="w-5 h-5 text-emerald-600"></i> Importar Excel
+                        <input type="file" id="excelUpload" accept=".xlsx, .xls, .csv" class="hidden">
+                    </label>
+                </form>
+            </div>
+
+            <div class="bg-white p-6 rounded-2xl shadow-sm border border-slate-100 lg:col-span-2 flex flex-col">
+                <div class="flex items-center justify-between mb-4">
+                    <div class="flex items-center gap-2">
+                        <i data-lucide="trending-up" class="w-5 h-5 text-indigo-600"></i>
+                        <h2 class="text-lg font-semibold">Projeção de Gastos</h2>
+                    </div>
+                    <div id="totalGlobal" class="text-sm font-medium text-slate-500 bg-slate-100 px-3 py-1 rounded-full">Carregando...</div>
+                </div>
+                <div class="relative flex-1 w-full min-h-[250px]">
+                    <canvas id="timelineChart"></canvas>
+                </div>
+            </div>
+        </div>
+
+        <div class="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden">
+            <div class="p-6 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div class="flex items-center gap-2">
+                    <i data-lucide="list" class="w-5 h-5 text-indigo-600"></i>
+                    <h2 class="text-lg font-semibold">Lista de Compras</h2>
+                </div>
+                <div class="flex items-center gap-2">
+                    <label for="monthFilter" class="text-sm text-slate-600 font-medium">Mês:</label>
+                    <select id="monthFilter" class="bg-slate-50 border border-slate-300 text-slate-700 text-sm rounded-lg p-2 outline-none">
+                        <option value="all">Todos</option>
+                    </select>
+                </div>
+            </div>
+            <div class="overflow-x-auto">
+                <table class="w-full text-left border-collapse">
+                    <thead>
+                        <tr class="bg-slate-50 text-slate-500 text-xs uppercase tracking-wider border-b border-slate-200">
+                            <th class="px-6 py-4 font-semibold cursor-pointer hover:text-indigo-600" onclick="setSort('name')">Compra</th>
+                            <th class="px-6 py-4 font-semibold cursor-pointer hover:text-indigo-600" onclick="setSort('date')">Data Inicial</th>
+                            <th class="px-6 py-4 font-semibold cursor-pointer hover:text-indigo-600" onclick="setSort('installmentValue')">Parcela</th>
+                            <th class="px-6 py-4 font-semibold">Progresso</th>
+                            <th class="px-6 py-4 font-semibold cursor-pointer hover:text-indigo-600" onclick="setSort('totalValue')">Total</th>
+                            <th class="px-6 py-4 font-semibold text-right">Ação</th>
+                        </tr>
+                    </thead>
+                    <tbody id="expenseList" class="divide-y divide-slate-100"></tbody>
+                </table>
+                <div id="emptyState" class="hidden flex-col items-center justify-center py-12 text-slate-400">
+                    <i data-lucide="inbox" class="w-12 h-12 mb-3 opacity-50"></i>
+                    <p>Nenhuma compra encontrada.</p>
+                </div>
+            </div>
+        </div>
+    </main>
+    <div id="toastContainer" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2"></div>
+</body>
+</html>
